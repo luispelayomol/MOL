@@ -1,30 +1,33 @@
-"""MÖL Wrapped 2026 – animated vertical video (1080x1920, 30 fps).
+"""MÖL Wrapped 2026 – animated vertical video (1080x1920, 30 fps), v2.
 
-Takes the five static slides and adds Spotify-Wrapped-style motion:
-envelope opening intro, element build-ins, bold colour-block transitions,
-glints, shine sweeps and pulse rings. The slide artwork itself is untouched.
+Run prep.py first (it splits every slide into a clean background plate and
+cut-out element layers). This script then animates:
+  * flowing neon waves in every background (elements stay crisp on top)
+  * a holographic card pack that tears open (Wrapped "paquete de tarjetas")
+  * clean element build-ins (slam / pop / rise) and idle floating
+  * Wrapped-style transitions: sound-wave burst, story swipe, ring ripple
 
-Usage: python3 render.py <slides_dir> <out.mp4>
-slides_dir must contain 1.jpg … 5.jpg in story order.
+Usage: python3 render.py <cache_dir> <out.mp4> [frame ...]
 """
 import math
+import os
 import subprocess
 import sys
 from multiprocessing import Pool
 
+import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFont
 
 W, H, FPS = 1080, 1920, 30
-LIME = (215, 242, 92)
-LILAC = (185, 166, 245)
-PURPLE = (91, 63, 214)
-INK = (14, 10, 34)
+HERE = os.path.dirname(os.path.abspath(__file__))
+LIME = np.array([215, 242, 92], np.float32)
+INK = np.array([14, 11, 26], np.float32)
 
-SLIDES_DIR = None
+YY, XX = np.mgrid[0:H, 0:W].astype(np.float32)
 
 
-# ---------------------------------------------------------------- easing
+# ------------------------------------------------------------------ easing
 def clamp(x, a=0.0, b=1.0):
     return max(a, min(b, x))
 
@@ -37,597 +40,738 @@ def ease_out_cubic(p):
     return 1 - (1 - p) ** 3
 
 
-def ease_in_out(p):
-    return 4 * p ** 3 if p < 0.5 else 1 - (-2 * p + 2) ** 3 / 2
-
-
 def ease_in_cubic(p):
     return p ** 3
 
 
-def ease_out_back(p, s=1.9):
+def ease_in_out(p):
+    return 4 * p ** 3 if p < 0.5 else 1 - (-2 * p + 2) ** 3 / 2
+
+
+def ease_out_back(p, s=1.7):
     p -= 1
     return 1 + (s + 1) * p ** 3 + s * p ** 2
 
 
 def ease_out_expo(p):
-    return 1 if p >= 1 else 1 - 2 ** (-10 * p)
+    return 1.0 if p >= 1 else 1 - 2 ** (-10 * p)
 
 
 def lerp(a, b, p):
     return a + (b - a) * p
 
 
-# ---------------------------------------------------------------- helpers
-def to_np(im):
-    return np.asarray(im, dtype=np.float32)
+def smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
 
 
-def to_im(a):
-    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+# ------------------------------------------------------------------ compositing
+def blit(frame, rgba, M, alpha=1.0, persp=False):
+    """Composite an RGBA uint8 layer onto float32 frame using a 2x3 affine or 3x3 homography."""
+    if alpha <= 0.003:
+        return
+    h, w = rgba.shape[:2]
+    pts = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32).reshape(-1, 1, 2)
+    if persp:
+        tp = cv2.perspectiveTransform(pts, M).reshape(-1, 2)
+    else:
+        tp = cv2.transform(pts, M).reshape(-1, 2)
+    x0, y0 = np.floor(tp.min(0)).astype(int) - 1
+    x1, y1 = np.ceil(tp.max(0)).astype(int) + 1
+    x0c, y0c, x1c, y1c = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    if x1c <= x0c or y1c <= y0c:
+        return
+    bw, bh = x1c - x0c, y1c - y0c
+    T = np.array([[1, 0, -x0c], [0, 1, -y0c], [0, 0, 1]], np.float64)
+    if persp:
+        M2 = T @ M
+        warped = cv2.warpPerspective(rgba, M2, (bw, bh), flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    else:
+        M3 = np.vstack([M, [0, 0, 1]])
+        M2 = (T @ M3)[:2]
+        warped = cv2.warpAffine(rgba, M2, (bw, bh), flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    a = warped[..., 3:4].astype(np.float32) * (alpha / 255.0)
+    roi = frame[y0c:y1c, x0c:x1c]
+    roi += (warped[..., :3].astype(np.float32) - roi) * a
 
 
-def star_poly(cx, cy, r, inner=0.18, rot=0.0):
+def affine(cx, cy, s=1.0, rot=0.0, tx=0.0, ty=0.0, sx=1.0):
+    """Layer-local matrix: scale/rotate about (cx, cy) (layer coords) then place at (cx+tx, cy+ty)."""
+    r = math.radians(rot)
+    c, si = math.cos(r) * s, math.sin(r) * s
+    A = np.array([[c * sx, -si], [si * sx, c]])
+    off = np.array([cx + tx, cy + ty]) - A @ np.array([cx, cy])
+    return np.hstack([A, off[:, None]]).astype(np.float64)
+
+
+def homography(w, h, dst_cx, dst_cy, scale=1.0, ry=0.0, rx=0.0, rz=0.0, f=1800.0):
+    """3D-rotate a w x h layer about its centre and project to screen centred at (dst_cx, dst_cy)."""
+    src = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+    ay, ax, az = math.radians(ry), math.radians(rx), math.radians(rz)
+    Ry = np.array([[math.cos(ay), 0, math.sin(ay)], [0, 1, 0], [-math.sin(ay), 0, math.cos(ay)]])
+    Rx = np.array([[1, 0, 0], [0, math.cos(ax), -math.sin(ax)], [0, math.sin(ax), math.cos(ax)]])
+    Rz = np.array([[math.cos(az), -math.sin(az), 0], [math.sin(az), math.cos(az), 0], [0, 0, 1]])
+    R = Rz @ Rx @ Ry
+    dst = []
+    for x, y in src:
+        p = np.array([(x - w / 2) * scale, (y - h / 2) * scale, 0.0])
+        q = R @ p
+        z = f + q[2]
+        dst.append([dst_cx + q[0] * f / z, dst_cy + q[1] * f / z])
+    return cv2.getPerspectiveTransform(src, np.array(dst, np.float32))
+
+
+def star_pts(cx, cy, r, inner=0.17):
     pts = []
     for i in range(8):
-        a = rot + i * math.pi / 4 - math.pi / 2
+        a = i * math.pi / 4 - math.pi / 2
         rr = r if i % 2 == 0 else r * inner
-        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
-    return pts
+        pts.append([cx + rr * math.cos(a), cy + rr * math.sin(a)])
+    return np.array(pts, np.float32)
 
 
-def add_glow_star(frame, cx, cy, r, color, alpha):
-    """Additive 4-point sparkle with soft glow (frame: float np array)."""
-    if alpha <= 0.01 or r < 1:
-        return frame
-    pad = int(r * 1.6) + 8
-    x0, y0 = int(cx - pad), int(cy - pad)
+def glow_star(frame, cx, cy, r, color, alpha):
+    if alpha <= 0.01 or r < 2:
+        return
+    pad = int(r * 2) + 6
+    x0, y0 = int(cx) - pad, int(cy) - pad
     size = 2 * pad
-    lay = Image.new("L", (size * 2, size * 2), 0)
-    d = ImageDraw.Draw(lay)
-    d.polygon([((x - x0) * 2, (y - y0) * 2) for x, y in star_poly(cx, cy, r)], fill=255)
-    lay = lay.resize((size, size), Image.LANCZOS)
-    glow = lay.filter(ImageFilter.GaussianBlur(r * 0.35))
-    m = (np.maximum(to_np(lay), to_np(glow) * 1.4) / 255.0) * alpha
-    xs, ys = max(0, x0), max(0, y0)
-    xe, ye = min(W, x0 + size), min(H, y0 + size)
+    m = np.zeros((size * 2, size * 2), np.uint8)
+    cv2.fillPoly(m, [((star_pts(cx - x0, cy - y0, r) * 2)).astype(np.int32)], 255, cv2.LINE_AA)
+    m = cv2.resize(m, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+    g = cv2.GaussianBlur(m, (0, 0), r * 0.3)
+    m = np.clip(np.maximum(m, g * 1.5), 0, 1) * alpha
+    xs, ys, xe, ye = max(0, x0), max(0, y0), min(W, x0 + size), min(H, y0 + size)
     if xe <= xs or ye <= ys:
-        return frame
+        return
     mm = m[ys - y0:ye - y0, xs - x0:xe - x0, None]
-    region = frame[ys:ye, xs:xe]
-    frame[ys:ye, xs:xe] = region + (np.array(color, np.float32) - region * 0.3) * mm
-    return frame
+    roi = frame[ys:ye, xs:xe]
+    roi += (np.array(color, np.float32) - roi) * mm
 
 
-def zoom_frame(img, s, cx=W / 2, cy=H / 2, dx=0, dy=0):
-    """Scale an RGB PIL image about (cx, cy), keep canvas size."""
+def zoom(frame, s, dx=0.0, dy=0.0):
     if abs(s - 1) < 1e-4 and dx == 0 and dy == 0:
-        return img
-    a = 1 / s
-    return img.transform(
-        (W, H), Image.AFFINE,
-        (a, 0, cx - a * cx - dx * a, 0, a, cy - a * cy - dy * a),
-        resample=Image.BILINEAR, fillcolor=INK)
+        return frame
+    M = np.array([[s, 0, W / 2 - s * W / 2 + dx], [0, s, H / 2 - s * H / 2 + dy]], np.float32)
+    return cv2.warpAffine(frame, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 
-def feather_rect(size, box, blur):
-    m = Image.new("L", size, 0)
-    ImageDraw.Draw(m).rectangle(box, fill=255)
-    return m.filter(ImageFilter.GaussianBlur(blur)) if blur else m
+# ------------------------------------------------------------------ background wave motion
+def flow_maps(kind, t, amp):
+    if kind == "flow":
+        dx = (15 * np.sin(YY * (2 * np.pi / 560) + 1.7 * t)
+              + 7 * np.sin(XX * (2 * np.pi / 430) + YY * 0.004 + 2.3 * t))
+        dy = (15 * np.sin(XX * (2 * np.pi / 640) + 1.3 * t + 1.0)
+              + 9 * np.sin(YY * (2 * np.pi / 380) - 1.9 * t))
+        # slow "breathing" towards / away from the centre
+        b = 0.022 * math.sin(t * 2.1)
+        dx += (XX - W / 2) * b
+        dy += (YY - H / 2) * b
+    elif kind == "rings":
+        cy1, cy2 = 0.0, 0.0
+        cx = W * 0.5
+        cy1 = H * 0.43
+        cy2 = H * 0.75
+        wgt = smoothstep(H * 0.6, H * 0.7, YY)
+        ex = XX - cx
+        ey1 = YY - cy1
+        ey2 = (YY - cy2) * 3.0
+        d1 = np.sqrt(ex ** 2 + ey1 ** 2) + 1
+        d2 = np.sqrt(ex ** 2 + ey2 ** 2) + 1
+        r1 = 10 * np.sin(d1 * (2 * np.pi / 95) - 5.0 * t)
+        r2 = 9 * np.sin(d2 * (2 * np.pi / 110) - 5.0 * t)
+        dx = (ex / d1 * r1) * (1 - wgt) + (ex / d2 * r2) * wgt
+        dy = (ey1 / d1 * r1) * (1 - wgt) + (ey2 / d2 * r2 / 3.0) * wgt
+    else:  # drift
+        dx = 6 * np.sin(YY * (2 * np.pi / 700) + 1.2 * t)
+        dy = 6 * np.sin(XX * (2 * np.pi / 800) + 1.0 * t)
+    return (XX - dx * amp).astype(np.float32), (YY - dy * amp).astype(np.float32)
 
 
-# ---------------------------------------------------------------- slides
-def load_base(path):
-    src = Image.open(path).convert("RGB")
-    sw, sh = src.size
-    s = W / sw
-    ih = round(sh * s)
-    oy = (H - ih) // 2
-    # extended background: cover-scaled, blurred, slightly darkened
-    cs = H / sh
-    cov = src.resize((round(sw * cs), H), Image.LANCZOS)
-    cx = (cov.width - W) // 2
-    bg = cov.crop((cx, 0, cx + W, H)).filter(ImageFilter.GaussianBlur(45))
-    bg = to_im(to_np(bg) * 0.8)
-    sharp = src.resize((W, ih), Image.LANCZOS)
-    mask = Image.new("L", (W, ih), 255)
-    md = ImageDraw.Draw(mask)
-    fade = 70
-    for i in range(fade):
-        v = int(255 * (i / fade) ** 1.5)
-        md.line([(0, i), (W, i)], fill=v)
-        md.line([(0, ih - 1 - i), (W, ih - 1 - i)], fill=v)
-    bg.paste(sharp, (0, oy), mask)
-    return bg, s, oy
+def moving_bg(plate, kind, t, amp):
+    if amp <= 0.001:
+        return plate.astype(np.float32)
+    mx, my = flow_maps(kind, t, amp)
+    out = cv2.remap(plate, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT).astype(np.float32)
+    if kind == "flow":
+        # neon pulse travelling through the waves
+        lum = out.max(axis=2, keepdims=True) / 255.0
+        pulse = 1 + 0.16 * amp * np.sin(YY[..., None] * 0.006 - t * 3.2) * lum
+        out *= pulse
+    return out
 
 
+# ------------------------------------------------------------------ slides
 class Layer:
-    def __init__(self, box, kind, start, dur=0.6, **kw):
-        self.box, self.kind, self.start, self.dur, self.kw = box, kind, start, dur, kw
+    def __init__(self, rgba, pos):
+        self.rgba = rgba
+        self.x, self.y = pos
+        h, w = rgba.shape[:2]
+        self.w, self.h = w, h
+        self.cx, self.cy = w / 2, h / 2
+
+    def draw(self, frame, s=1.0, rot=0.0, tx=0.0, ty=0.0, alpha=1.0, sx=1.0):
+        M = affine(self.cx, self.cy, s, rot, tx, ty, sx)
+        M[0, 2] += self.x
+        M[1, 2] += self.y
+        blit(frame, self.rgba, M, alpha)
+
+
+def load_slide(cache, n):
+    d = np.load(os.path.join(cache, f"{n}.npz"))
+    layers = {}
+    for k in d.files:
+        if k.startswith("L"):
+            name = k.split("_", 1)[1]
+            idx = k.split("_", 1)[0][1:]
+            layers[name] = Layer(d[k], tuple(d[f"P{idx}_{name}"]))
+    return {"plate": d["plate"], "design": d["design"], "oy": int(d["oy"]), "L": layers}
+
+
+def anim_in(kind, t, start, dur):
+    """Returns (scale, ty, alpha, shake)."""
+    if kind == "none":
+        return 1, 0, 1, 0
+    p = prog(t, start, dur)
+    if p <= 0:
+        return 1, 0, 0, 0
+    if kind == "rise":
+        e = ease_out_cubic(p)
+        return 1, (1 - e) * 70, clamp(p * 2.2), 0
+    if kind == "drop":
+        e = ease_out_cubic(p)
+        return 1, -(1 - e) * 50, clamp(p * 2.2), 0
+    if kind == "pop":
+        return max(0.01, lerp(0.3, 1, ease_out_back(p, 2.0))), 0, clamp(p * 4), 0
+    if kind == "slam":
+        s = lerp(2.0, 1, ease_out_expo(p))
+        land = start + dur * 0.4
+        sh = 0
+        if t > land:
+            st = t - land
+            sh = 16 * math.exp(-st * 10) * math.sin(st * 65)
+        return s, 0, clamp(p * 4), sh
+    if kind == "big":  # rises from below with bounce
+        e = ease_out_back(p, 1.5)
+        return lerp(0.7, 1, e), (1 - e) * 260, clamp(p * 3), 0
+    return 1, 0, 1, 0
 
 
 class Slide:
-    def __init__(self, idx, layers, duration, fx=None):
-        self.base, self.s, self.oy = load_base(f"{SLIDES_DIR}/{idx}.jpg")
-        self.duration = duration
-        self.fx = fx
-        blurred = self.base.filter(ImageFilter.GaussianBlur(30))
-        bl = to_np(blurred)
-        plate = to_np(self.base)
-        self.layers = []
-        for L in layers:
-            x0, y0, x1, y1 = self.map_box(L.box)
-            pad = 26
-            px0, py0, px1, py1 = x0 - pad, y0 - pad, x1 + pad, y1 + pad
-            crop = self.base.crop((px0, py0, px1, py1))
-            m = feather_rect(crop.size, (pad, pad, crop.width - pad, crop.height - pad), 10)
-            rgba = crop.convert("RGBA")
-            rgba.putalpha(m)
-            L.img = rgba
-            L.pos = (px0, py0)
-            L.center = ((px0 + px1) / 2, (py0 + py1) / 2)
-            hmask = Image.new("L", (W, H), 0)
-            ImageDraw.Draw(hmask).rounded_rectangle((x0 - 10, y0 - 10, x1 + 10, y1 + 10), radius=60, fill=255)
-            hmask = hmask.filter(ImageFilter.GaussianBlur(28))
-            hm = to_np(hmask.crop((px0, py0, px1, py1)))[..., None] / 255.0
-            dim = L.kw.get("dim", 0.6)
-            reg = plate[py0:py1, px0:px1]
-            plate[py0:py1, px0:px1] = reg * (1 - hm) + bl[py0:py1, px0:px1] * dim * hm
-            self.layers.append(L)
-        self.plate = to_im(plate)
-        self.build_end = max((L.start + L.dur for L in self.layers), default=0) + 0.15
+    kind = "flow"
+    duration = 4.0
+    builds = {}  # name -> (kind, start, dur)
+    idle = {}
 
-    def map_box(self, b):
-        x0, y0, x1, y1 = b
-        return (round(x0 * self.s), round(y0 * self.s + self.oy),
-                round(x1 * self.s), round(y1 * self.s + self.oy))
+    def __init__(self, data):
+        self.d = data
+        self.plate = data["plate"]
+        self.L = data["L"]
 
-    def map_pt(self, x, y):
-        return x * self.s, y * self.s + self.oy
+    def bg(self, t):
+        amp = clamp(t / 0.8) if self.ramp else 1.0
+        return moving_bg(self.plate, self.kind, t, amp)
 
-    def render(self, t, zoom=True):
+    ramp = False
+
+    def idle_xform(self, name, t):
+        """Gentle floating once the element has landed."""
+        k = self.idle.get(name)
+        if not k:
+            return 1, 0, 0
+        amp = clamp((t - k.get("after", 0)) / 0.6)
+        ph = k.get("ph", 0)
+        s = 1 + k.get("pulse", 0) * math.sin(t * 2.4 + ph) * amp
+        ty = k.get("bob", 0) * math.sin(t * 2.0 + ph) * amp
+        rot = k.get("rock", 0) * math.sin(t * 1.7 + ph) * amp
+        return s, ty, rot
+
+    def render(self, t):
+        frame = self.bg(t)
         shake = 0.0
-        frame = self.plate.copy()
-        for L in self.layers:
-            p = prog(t, L.start, L.dur)
-            if p <= 0:
-                continue
-            sc, dx, dy, a, sx = 1.0, 0.0, 0.0, 1.0, 1.0
-            k = L.kind
-            if k == "up":
-                e = ease_out_cubic(p)
-                dy = (1 - e) * L.kw.get("dist", 90)
-                a = clamp(p * 2.2)
-            elif k == "down":
-                e = ease_out_cubic(p)
-                dy = -(1 - e) * 60
-                a = clamp(p * 2)
-            elif k == "pop":
-                sc = max(0.01, lerp(0.35, 1.0, ease_out_back(p, 2.2)))
-                a = clamp(p * 3)
-            elif k == "slam":
-                sc = lerp(L.kw.get("from", 1.9), 1.0, ease_out_expo(p))
-                a = clamp(p * 3.5)
-                land = L.start + L.dur * 0.45
-                if t > land:
-                    st = t - land
-                    shake = max(shake, 18 * math.exp(-st * 11) * math.sin(st * 70))
-            elif k == "flip":
-                sx = max(0.02, ease_out_back(p, 1.4))
-                sc = lerp(0.8, 1.0, ease_out_cubic(p))
-                dy = (1 - ease_out_cubic(p)) * 120
-                a = clamp(p * 3)
-            img = L.img
-            if a < 1:
-                al = img.getchannel("A").point(lambda v, a=a: int(v * a))
-                img = img.copy()
-                img.putalpha(al)
-            if abs(sc - 1) > 1e-3 or abs(sx - 1) > 1e-3:
-                nw = max(1, round(img.width * sc * sx))
-                nh = max(1, round(img.height * sc))
-                img = img.resize((nw, nh), Image.BILINEAR)
-            cx, cy = L.center
-            x = round(cx - img.width / 2 + dx)
-            y = round(cy - img.height / 2 + dy)
-            frame.paste(img, (x, y), img)
-        # settle onto the untouched artwork once everything has landed
-        fp = prog(t, self.build_end, 0.35)
-        if fp > 0:
-            frame = Image.blend(frame, self.base, fp)
-        arr = to_np(frame)
-        if self.fx:
-            arr = self.fx(self, arr, t)
-        frame = to_im(arr)
-        if zoom:
-            s = 1.0 + 0.035 * clamp(t / self.duration)
-            frame = zoom_frame(frame, s, dy=shake * 0.4, dx=shake)
-        elif shake:
-            frame = zoom_frame(frame, 1.0, dx=shake, dy=shake * 0.4)
+        for name, L in self.L.items():
+            kind, st, du = self.builds.get(name, ("none", 0, 0))
+            s, ty, a, sh = anim_in(kind, t, st, du)
+            shake += sh
+            s2, ty2, rot = self.idle_xform(name, t)
+            L.draw(frame, s * s2, rot, 0, ty + ty2, a)
+        frame = self.fx(frame, t)
+        z = 1.0 + 0.03 * clamp(t / self.duration)
+        return zoom(frame, z, shake, shake * 0.4)
+
+    def fx(self, frame, t):
+        return frame
+
+    def P(self, x, y):  # source (864-wide) coords -> frame coords
+        return x * 1.25, y * 1.25 + self.d["oy"]
+
+
+class S1(Slide):
+    duration = 3.4
+    ramp = True
+    idle = {"drink": {"bob": 12, "rock": 2.0, "after": 0.2},
+            "title": {"pulse": 0.012, "after": 0.2}}
+
+    def fx(self, frame, t):
+        x, y = self.P(722, 423)
+        tw = 0.5 + 0.5 * math.sin(t * 5.5)
+        glow_star(frame, x, y, 30 + 14 * tw, LIME, clamp(t * 2) * (0.3 + 0.7 * tw))
         return frame
 
 
-# ---------------------------------------------------------------- per-slide fx
-def fx_s1(sl, arr, t):
-    x, y = sl.map_pt(722, 423)
-    tw = 0.5 + 0.5 * math.sin(t * 5.5)
-    a = clamp((t - 1.0) * 3) * (0.35 + 0.65 * tw)
-    return add_glow_star(arr, x, y, 34 + 12 * tw, LIME, a)
+class S2(Slide):
+    duration = 3.9
+    builds = {"logo": ("drop", 0.1, 0.5), "kicker": ("rise", 0.25, 0.55),
+              "band": ("slam", 0.5, 0.65), "sub": ("rise", 1.0, 0.55),
+              "objects": ("big", 1.2, 0.8), "handle": ("rise", 1.5, 0.5)}
+    idle = {"objects": {"bob": 10, "rock": 1.2, "after": 2.0},
+            "band": {"pulse": 0.015, "after": 1.4, "ph": 1.0}}
 
 
-def fx_s3(sl, arr, t):
-    # camera flash right as the camera lands
-    p = prog(t, 0.78, 0.45)
-    if 0 < p < 1:
-        a = (1 - p) ** 2 * 0.85
-        arr = arr + (255 - arr) * a
-    return arr
+class S3(Slide):
+    duration = 3.9
+    builds = {"logo": ("drop", 0.1, 0.5), "title": ("slam", 0.25, 0.7),
+              "objects": ("pop", 0.6, 0.65), "name": ("rise", 1.1, 0.5),
+              "sub": ("rise", 1.25, 0.5), "handle": ("rise", 1.4, 0.5)}
+    idle = {"objects": {"bob": 11, "rock": 1.5, "after": 1.4}}
 
-
-def fx_s4(sl, arr, t):
-    for i, (px, py, r) in enumerate([(567, 360, 38), (225, 621, 34), (567, 1017, 40),
-                                     (762, 160, 16), (147, 330, 14), (780, 550, 14)]):
-        x, y = sl.map_pt(px, py)
-        tw = 0.5 + 0.5 * math.sin(t * 4.2 + i * 1.7)
-        a = clamp((t - 1.3) * 2) * tw * 0.75
-        arr = add_glow_star(arr, x, y, r * (0.8 + 0.4 * tw), (225, 235, 255), a)
-    # holographic shine sweeping across the card
-    for start in (1.35, 3.0):
-        p = prog(t, start, 0.9)
+    def fx(self, frame, t):
+        p = prog(t, 0.75, 0.45)
         if 0 < p < 1:
-            pos = lerp(-500, 1700, ease_in_out(p))
-            yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-            band = np.exp(-(((xx + yy * 0.55) - pos) / 70.0) ** 2) * 0.55
-            arr = arr + (255 - arr) * (band * sl.card_mask)[..., None]
-    return arr
+            a = (1 - p) ** 2 * 0.85
+            frame += (255 - frame) * a
+        return frame
 
 
-def fx_s5(sl, arr, t):
-    cx, cy = sl.map_pt(432, 975)
-    yy, xx = np.ogrid[0:H, 0:W]
-    d = np.sqrt(((xx - cx) / 1.0) ** 2 + ((yy - cy) / 0.32) ** 2).astype(np.float32)
-    ring = np.zeros((H, W), np.float32)
-    k = clamp((t - 1.2) * 2)
-    for j in range(3):
-        ph = ((t * 0.55 + j / 3) % 1.0)
-        r = 60 + ph * 560
-        ring += np.exp(-((d - r) / 9.0) ** 2) * (1 - ph) * 0.55 * k
-    col = np.array([120, 220, 255], np.float32)
-    arr = arr + (col - arr * 0.4) * ring[..., None] * 0.6
-    # ambient sparkles
-    for i, (px, py, r) in enumerate([(90, 165, 16), (770, 160, 20), (735, 505, 14), (115, 620, 12), (790, 870, 12)]):
-        x, y = sl.map_pt(px, py)
-        tw = 0.5 + 0.5 * math.sin(t * 3.8 + i * 2.1)
-        arr = add_glow_star(arr, x, y, r * (0.8 + 0.5 * tw), (210, 225, 255), k * tw * 0.7)
-    return arr
+class S5(Slide):
+    duration = 4.8
+    kind = "rings"
+    builds = {"logo": ("drop", 0.1, 0.5), "title": ("slam", 0.25, 0.7),
+              "sub": ("rise", 0.7, 0.55), "char": ("big", 0.9, 0.85), "handle": ("rise", 1.3, 0.5)}
+    idle = {"char": {"bob": 16, "rock": 3.5, "after": 1.8}}
+
+    def fx(self, frame, t):
+        k = clamp((t - 0.5) * 2)
+        for i, (px, py, r) in enumerate([(90, 165, 16), (770, 160, 20), (735, 505, 14),
+                                         (115, 620, 12), (790, 870, 12), (60, 940, 10)]):
+            x, y = self.P(px, py)
+            tw = 0.5 + 0.5 * math.sin(t * 3.8 + i * 2.1)
+            glow_star(frame, x, y, r * (0.8 + 0.6 * tw), (215, 228, 255), k * tw * 0.8)
+        return frame
 
 
-def make_card_mask(sl):
-    x0, y0, x1, y1 = sl.map_box((180, 320, 688, 1030))
-    rr = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(rr).rounded_rectangle((x0, y0, x1, y1), radius=40, fill=255)
-    lum = sl.base.convert("L").point(lambda v: 255 if v > 55 else 0)
-    m = Image.composite(lum, Image.new("L", (W, H), 0), rr)
-    m = m.filter(ImageFilter.MaxFilter(15)).filter(ImageFilter.MinFilter(15))
-    m = m.filter(ImageFilter.GaussianBlur(3))
-    return to_np(m) / 255.0
+# ------------------------------------------------------------------ holographic pack
+FONT_BIG = os.path.join(HERE, "fonts", "Anton.ttf")
+FONT_SM = os.path.join(HERE, "fonts", "ArchivoBlack.ttf")
+PW, PH = 640, 880
+TEAR_Y = 78
 
 
-# ---------------------------------------------------------------- timeline
-LOGO = (300, 75, 565, 150)
-HANDLE = (300, 1040, 565, 1105)
-
-INTRO = 3.3
-SEG = []  # (slide_index, global_start, duration)
-
-
-def build_slides():
-    s1 = Slide(1, [
-        Layer(LOGO, "down", 0.05, 0.5),
-        Layer((60, 185, 810, 510), "slam", 0.15, 0.7, **{"from": 2.2}),
-        Layer((215, 565, 645, 1012), "pop", 0.75, 0.7),
-        Layer(HANDLE, "up", 1.0, 0.5, dist=40),
-    ], 3.0, fx_s1)
-    s2 = Slide(2, [
-        Layer(LOGO, "down", 0.15, 0.5),
-        Layer((190, 205, 675, 282), "up", 0.3, 0.55),
-        Layer((40, 292, 824, 486), "slam", 0.55, 0.65, **{"from": 2.4}),
-        Layer((185, 500, 680, 606), "up", 1.05, 0.55),
-        Layer((118, 640, 760, 1015), "up", 1.3, 0.7, dist=160),
-        Layer(HANDLE, "up", 1.5, 0.5, dist=40),
-    ], 3.8)
-    s3 = Slide(3, [
-        Layer(LOGO, "down", 0.15, 0.5),
-        Layer((60, 188, 805, 392), "slam", 0.3, 0.7, **{"from": 2.0}),
-        Layer((135, 398, 765, 838), "pop", 0.65, 0.65),
-        Layer((300, 852, 565, 934), "up", 1.15, 0.5),
-        Layer((180, 935, 685, 1018), "up", 1.3, 0.5),
-        Layer(HANDLE, "up", 1.45, 0.5, dist=40),
-    ], 3.9, fx_s3)
-    s4 = Slide(4, [
-        Layer((195, 110, 670, 182), "up", 0.2, 0.55),
-        Layer((160, 188, 705, 278), "up", 0.35, 0.55),
-        Layer((168, 305, 700, 1050), "flip", 0.55, 0.8, dim=0.3),
-        Layer((300, 1060, 565, 1112), "up", 1.2, 0.5, dist=40),
-    ], 4.3, fx_s4)
-    s4.card_mask = make_card_mask(s4)
-    s5 = Slide(5, [
-        Layer(LOGO, "down", 0.15, 0.5),
-        Layer((110, 190, 755, 315), "slam", 0.3, 0.7, **{"from": 2.1}),
-        Layer((150, 322, 715, 412), "up", 0.75, 0.55),
-        Layer((205, 455, 660, 1000), "pop", 0.95, 0.75, dim=0.4),
-        Layer((300, 1060, 565, 1112), "up", 1.35, 0.5, dist=40),
-    ], 4.8, fx_s5)
-    return [s1, s2, s3, s4, s5]
+def holo_texture(w, h, seed):
+    """Large iridescent foil texture (pastel cyan / pink / lilac / white)."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    rng = np.random.default_rng(seed)
+    f = np.zeros((h, w), np.float32)
+    for _ in range(5):
+        a, b = rng.uniform(-1, 1, 2)
+        k = rng.uniform(0.004, 0.011)
+        f += np.sin((x * a + y * b) * k + rng.uniform(0, 6.28))
+    f = (f - f.min()) / (f.max() - f.min())
+    pal = np.array([[245, 250, 255], [150, 240, 245], [205, 225, 255], [250, 190, 235],
+                    [215, 195, 255], [180, 250, 225], [245, 250, 255]], np.float32)
+    idx = f * (len(pal) - 1)
+    i0 = np.floor(idx).astype(int).clip(0, len(pal) - 2)
+    fr = (idx - i0)[..., None]
+    tex = pal[i0] * (1 - fr) + pal[i0 + 1] * fr
+    # fine foil grain + vertical streaks like the reference pack
+    streak = 0.5 + 0.5 * np.sin(x * 0.045 + np.sin(y * 0.01) * 2)
+    tex = tex * (0.93 + 0.07 * streak[..., None])
+    noise = rng.normal(0, 4, (h, w, 1)).astype(np.float32)
+    return np.clip(tex + noise, 0, 255)
 
 
-TRANS = 0.8  # transition length; slides swap at its midpoint
-
-STATE = {}
-
-
-def init_worker(slides_dir):
-    global SLIDES_DIR
-    SLIDES_DIR = slides_dir
-    slides = build_slides()
-    STATE["slides"] = slides
-    # global schedule: slide k starts at start[k]; transitions centered on boundaries
-    starts = [INTRO]
-    for sl in slides[:-1]:
-        starts.append(starts[-1] + sl.duration)
-    STATE["starts"] = starts
-    STATE["total"] = starts[-1] + slides[-1].duration
-    s1 = slides[0]
-    ih = H - 2 * s1.oy
-    STATE["card"] = s1.plate.crop((0, s1.oy, W, s1.oy + ih))
-    dark = to_im(to_np(s1.plate.resize((9, 16), Image.BOX).resize((W, H), Image.BICUBIC).filter(ImageFilter.GaussianBlur(40))) * 0.6)
-    STATE["intro_bg"] = dark
+def pack_shape():
+    """Alpha of a foil pack with crimped top/bottom edges."""
+    m = np.zeros((PH, PW), np.uint8)
+    teeth = 12
+    pts_top, pts_bot = [], []
+    for i in range(0, PW + 1, teeth):
+        pts_top.append([i, 0 if (i // teeth) % 2 == 0 else 7])
+        pts_bot.append([PW - i, PH if (i // teeth) % 2 == 0 else PH - 7])
+    poly = np.array(pts_top + [[PW, 10], [PW, PH - 10]] + pts_bot + [[0, PH - 10], [0, 10]], np.int32)
+    big = np.zeros((PH * 2, PW * 2), np.uint8)
+    cv2.fillPoly(big, [poly * 2], 255, cv2.LINE_AA)
+    m = cv2.resize(big, (PW, PH), interpolation=cv2.INTER_AREA)
+    return m
 
 
-def total_frames(slides_dir):
-    init_worker(slides_dir)
-    return int(round(STATE["total"] * FPS))
+def pack_text(lines, small, tag):
+    """Black print on the pack (title, vertical WRAPPED2026, small caption)."""
+    im = Image.new("L", (PW, PH), 0)
+    d = ImageDraw.Draw(im)
+    fb = ImageFont.truetype(FONT_BIG, 136)
+    y = 110
+    for ln in lines:
+        d.text((42, y), ln, font=fb, fill=255)
+        y += 146
+    fs = ImageFont.truetype(FONT_SM, 21)
+    d.multiline_text((44, PH - 128), small, font=fs, fill=255, spacing=4)
+    d.text((PW - 128, PH - 104), tag, font=fs, fill=255)
+    # vertical brand strip
+    fv = ImageFont.truetype(FONT_BIG, 64)
+    v = Image.new("L", (640, 110), 0)
+    ImageDraw.Draw(v).text((0, 0), "WRAPPED2026", font=fv, fill=255)
+    v = v.crop(v.getbbox()).rotate(-90, expand=True)
+    im.paste(255, (PW - 30 - v.width, 118), v)
+    ImageDraw.Draw(im).ellipse((PW - 30 - v.width + v.width / 2 - 26, 30 + 10, PW - 30 - v.width / 2 + 26, 30 + 62),
+                               fill=255)
+    fl = ImageFont.truetype(FONT_SM, 22)
+    tw = d.textlength("MÖL", font=fl)
+    cxl = PW - 30 - v.width / 2
+    ImageDraw.Draw(im).text((cxl - tw / 2, 54), "MÖL", font=fl, fill=0)
+    return np.asarray(im, np.float32) / 255.0
 
 
-# ---------------------------------------------------------------- intro (envelope)
-EX0, EX1, EY0, EY1 = 130, 950, 1160, 1660  # envelope rect
-FLAP_H = 330
+class Pack:
+    def __init__(self, lines, small, tag, seed):
+        self.shape = pack_shape().astype(np.float32) / 255.0
+        self.text = pack_text(lines, small, tag)
+        self.tex = holo_texture(PW + 400, PH + 400, seed)
+        y, x = np.mgrid[0:PH, 0:PW].astype(np.float32)
+        # pillow shading: darker at the sides & crimps
+        sx = 1 - 0.18 * ((x - PW / 2) / (PW / 2)) ** 4
+        sy = 1 - 0.25 * (np.clip(np.abs(y - PH / 2) - PH / 2 + 60, 0, None) / 60) ** 2
+        self.shade = (sx * sy)[..., None]
+        self.x, self.y = x, y
+        rng = np.random.default_rng(seed + 1)
+        jag = np.cumsum(rng.normal(0, 1.2, PW))
+        jag = jag - np.linspace(jag[0], jag[-1], PW)
+        self.tear = TEAR_Y + np.clip(jag, -6, 6)
+
+    def image(self, t, tilt):
+        ox = int(200 + 140 * math.sin(t * 0.9) + tilt * 6)
+        oy = int(200 + 120 * math.cos(t * 0.7))
+        tex = self.tex[oy:oy + PH, ox:ox + PW]
+        # moving specular sheen
+        pos = (t * 260 + tilt * 30) % (PW + PH + 600) - 300
+        sheen = np.exp(-(((self.x * 0.8 + self.y * 0.6) - pos) / 90) ** 2)[..., None] * 0.5
+        rgb = tex * self.shade
+        rgb = rgb + (255 - rgb) * sheen
+        ta = self.text[..., None]
+        rgb = rgb * (1 - ta) + np.array([12, 12, 14], np.float32) * ta
+        # crimp seal lines
+        a = self.shape.copy()
+        return rgb, a
+
+    def layers(self, t, tilt):
+        rgb, a = self.image(t, tilt)
+        cut = (self.y > self.tear[None, :]).astype(np.float32)
+        cut = cv2.GaussianBlur(cut, (0, 0), 0.8)
+        body = np.dstack([rgb, a * cut * 255]).clip(0, 255)
+        strip = np.dstack([rgb, a * (1 - cut) * 255]).clip(0, 255)
+        return body.astype(np.uint8), strip.astype(np.uint8)
 
 
-def draw_env_layers(t, oy, rot):
-    """Returns (back_rgba, front_rgba) full-frame layers, 2x supersampled."""
-    SS = 2
-    rx0, ry0, rx1, ry1 = 40, 650, 1040, 1800
-    rw, rh = (rx1 - rx0) * SS, (ry1 - ry0) * SS
-
-    def P(x, y):
-        return ((x - rx0) * SS, (y + oy - ry0) * SS)
-
-    back = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
-    front = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
-    db, df = ImageDraw.Draw(back), ImageDraw.Draw(front)
-    # back panel
-    db.rectangle([P(EX0, EY0), P(EX1, EY1)], fill=(120, 96, 222, 255))
-    # flap
-    fp = ease_in_out(prog(t, 1.1, 0.5))
-    c = math.cos(fp * math.pi)
-    apex = (540, EY0 + FLAP_H * c)
-    if c >= 0:
-        flap_col = tuple(int(v) for v in np.array(LILAC) * (0.92 + 0.08 * c)) + (255,)
-        tgt = df
-    else:
-        flap_col = (150, 128, 236, 255)
-        tgt = db
-    # pocket (front)
-    df.polygon([P(EX0, EY0), P(540, EY0 + 300), P(EX1, EY0), P(EX1, EY1), P(EX0, EY1)],
-               fill=LILAC + (255,))
-    df.polygon([P(EX0, EY1), P(540, EY0 + 250), P(EX1, EY1)], fill=(198, 182, 250, 255))
-    tgt.polygon([P(EX0, EY0), P(*apex), P(EX1, EY0)], fill=flap_col)
-    # seal sparkle on closed flap
-    if c > 0.2:
-        sa = int(255 * clamp((c - 0.2) / 0.8))
-        pts = [P(x, y) for x, y in star_poly(apex[0], apex[1] - 8, 46 + 6 * math.sin(t * 9))]
-        df.polygon(pts, fill=LIME + (sa,))
-    back = back.resize((rw // SS, rh // SS), Image.LANCZOS)
-    front = front.resize((rw // SS, rh // SS), Image.LANCZOS)
-    if rot:
-        back = back.rotate(rot, Image.BICUBIC, center=(540 - rx0, 1400 - ry0))
-        front = front.rotate(rot, Image.BICUBIC, center=(540 - rx0, 1400 - ry0))
-    return back, front, (rx0, ry0)
+def rounded_rgba(img, radius):
+    h, w = img.shape[:2]
+    m = np.zeros((h * 2, w * 2), np.uint8)
+    cv2.rectangle(m, (radius * 2, 0), (w * 2 - radius * 2, h * 2), 255, -1)
+    cv2.rectangle(m, (0, radius * 2), (w * 2, h * 2 - radius * 2), 255, -1)
+    for cx, cy in [(radius, radius), (w - radius, radius), (radius, h - radius), (w - radius, h - radius)]:
+        cv2.circle(m, (cx * 2, cy * 2), radius * 2, 255, -1, cv2.LINE_AA)
+    m = cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA)
+    return np.dstack([img, m])
 
 
-def rounded_card(img, w, h, radius):
-    c = img.resize((max(1, int(w)), max(1, int(h))), Image.BILINEAR).convert("RGBA")
-    m = Image.new("L", c.size, 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, c.width - 1, c.height - 1), radius=int(radius), fill=255)
-    c.putalpha(m)
-    return c
+def stage_bg(t):
+    """Dark stage with violet floor glow, like the reference pack screen."""
+    g = np.exp(-(((XX - W / 2) / 700) ** 2 + ((YY - H * 0.92) / 520) ** 2))
+    g2 = np.exp(-(((XX - W / 2) / 500) ** 2 + ((YY - H * 0.48) / 700) ** 2)) * 0.25
+    col = np.array([88, 60, 230], np.float32)
+    f = INK + col * (g * (0.85 + 0.1 * math.sin(t * 2)) + g2)[..., None]
+    return f
 
 
-def render_intro(t):
-    s1 = STATE["slides"][0]
-    zp = ease_in_out(prog(t, 2.35, 0.95))
-    bg = Image.blend(STATE["intro_bg"], s1.plate, zp)
-    arr = to_np(bg)
-    # twinkles
-    for i, (x, y, r) in enumerate([(170, 430, 30), (900, 560, 40), (220, 900, 22), (860, 1000, 26),
-                                   (520, 330, 18), (960, 1750, 24), (110, 1780, 30)]):
-        tw = 0.5 + 0.5 * math.sin(t * 6 + i * 1.3)
-        a = clamp(t * 2) * (1 - zp) * tw
-        arr = add_glow_star(arr, x, y, r * (0.7 + 0.5 * tw), LIME if i % 2 == 0 else LILAC, a)
-    frame = to_im(arr)
+def pack_sequence(frame, pack, t, card, card_final, after_out=None):
+    """Draws the pack timeline on frame.
 
-    # envelope motion
-    ein = ease_out_back(prog(t, 0.0, 0.7), 1.6)
-    oy = (1 - ein) * 1300
-    drop = ease_in_cubic(prog(t, 2.25, 0.75))
-    oy += drop * 1400
-    wig = prog(t, 0.7, 0.45)
-    rot = 5 * math.sin(wig * math.pi * 4) * (1 - wig) if 0 < wig < 1 else 0
-    back, front, (rx0, ry0) = draw_env_layers(t, oy, rot)
+    card: RGBA uint8 (the card that comes out)
+    card_final: function(p) -> (cx, cy, scale, ry, rx) for the card once it leaves the pack
+    Timeline: 0-0.7 drop in, 0.7-1.5 float, 1.5-2.0 tear strip, 1.9-2.7 card rises,
+    2.3-3.1 pack falls, 2.7-3.5 card to final.
+    """
+    cx = W / 2
+    drop = ease_out_back(prog(t, 0.0, 0.75), 1.3)
+    py = lerp(-700, H * 0.5, drop)
+    fall = ease_in_cubic(prog(t, 2.35, 0.75))
+    py += fall * 1500
+    float_amp = clamp((t - 0.6) / 0.5) * (1 - prog(t, 2.2, 0.3))
+    py += 14 * math.sin(t * 2.6) * float_amp
+    ry = 14 * math.sin(t * 1.9) * float_amp + (1 - drop) * 25
+    rx = 7 * math.sin(t * 1.5 + 1) * float_amp
+    rz = 2.5 * math.sin(t * 1.3) * float_amp
+    shake = 0
+    if 1.45 < t < 1.65:
+        shake = 6 * math.sin((t - 1.45) * 120)
+    body, strip = pack.layers(t, ry)
+    Hm = homography(PW, PH, cx + shake, py, 1.0, ry, rx, rz)
 
-    # card
-    card_src = STATE["card"]
-    cw0 = 520
-    ch0 = cw0 * card_src.height / card_src.width
-    up = ease_in_out(prog(t, 1.45, 0.95))
-    top = lerp(EY0 + 40, 240, up) + oy * (1 - up)
-    cx0 = 540 - cw0 / 2
-    # zoom to full frame
-    fx, fy, fw, fh = 0, s1.oy, W, card_src.height
-    x = lerp(cx0, fx, zp)
-    y = lerp(top, fy, zp)
-    w = lerp(cw0, fw, zp)
-    h = lerp(ch0, fh, zp)
-    tilt = lerp(-4 * up * (1 - up) * 4, 0, zp) if up < 1 else 0
-    card = rounded_card(card_src, w, h, lerp(26, 0, zp))
-    inside = top + ch0 > EY0 + oy and zp == 0
+    # card (behind the pack body) rising out
+    ch, cw = card.shape[:2]
+    rise = ease_in_out(prog(t, 1.9, 0.85))
+    out = ease_in_out(prog(t, 2.75, 0.8))
+    base_scale = (PW - 80) / cw
+    py_still = lerp(-700, H * 0.5, drop)  # pack position ignoring the fall
+    in_y = py_still + lerp(40, -330, rise)
+    in_ry = (ry * 0.5) * (1 - rise) + 6 * math.sin(t * 2) * rise
+    fx, fy, fs, fry, frx = card_final(out)
+    c_x = lerp(cx, fx, out)
+    c_y = lerp(in_y, fy, out)
+    c_s = lerp(base_scale, fs, out)
+    c_ry = lerp(in_ry, fry, out)
+    c_rx = lerp(rx * 0.5 * (1 - rise), frx, out)
+    if t > 1.9:
+        Hc = homography(cw, ch, c_x, c_y, c_s, c_ry, c_rx)
+        blit(frame, card, Hc, 1.0, persp=True)
 
-    frame.paste(back, (rx0, ry0), back)
-    if inside:
-        # clip card to the envelope interior while it is still in the pocket
-        clip_h = int(EY1 + oy - y)
-        if clip_h > 0:
-            cc = card.crop((0, 0, card.width, min(card.height, clip_h)))
-            frame.paste(cc, (int(x), int(y)), cc)
-        frame.paste(front, (rx0, ry0), front)
-    else:
-        frame.paste(front, (rx0, ry0), front)
-        if zp > 0 and zp < 1:
-            sh = Image.new("RGBA", (int(w) + 80, int(h) + 80), (0, 0, 0, 0))
-            ImageDraw.Draw(sh).rounded_rectangle((40, 50, int(w) + 40, int(h) + 50), radius=30,
-                                                 fill=(0, 0, 0, int(140 * (1 - zp))))
-            sh = sh.filter(ImageFilter.GaussianBlur(22))
-            frame.paste(sh, (int(x) - 40, int(y) - 40), sh)
-        if tilt:
-            card = card.rotate(tilt, Image.BICUBIC, expand=True)
-        frame.paste(card, (int(x + (w - card.width) / 2), int(y + (h - card.height) / 2)), card)
+    if fall < 1:
+        blit(frame, body, Hm, 1.0, persp=True)
+        # strip: rides the pack until torn, then flies away up-left
+        tp = ease_in_out(prog(t, 1.55, 0.55))
+        if tp < 1:
+            Hs = Hm.copy()
+            if tp > 0:
+                T = np.array([[1, 0, -60 * tp], [0, 1, -260 * tp ** 1.4], [0, 0, 1]])
+                ang = math.radians(-12 * tp)
+                pcx, pcy = cx, py - PH / 2 + TEAR_Y / 2
+                R = np.array([[math.cos(ang), -math.sin(ang), 0], [math.sin(ang), math.cos(ang), 0], [0, 0, 1]])
+                C = np.array([[1, 0, pcx], [0, 1, pcy], [0, 0, 1]])
+                Ci = np.array([[1, 0, -pcx], [0, 1, -pcy], [0, 0, 1]])
+                Hs = T @ C @ R @ Ci @ Hm
+            blit(frame, strip, Hs, 1 - tp ** 3, persp=True)
     return frame
 
 
-# ---------------------------------------------------------------- transitions
-COLS = [LIME, LILAC, PURPLE, INK]
+# ------------------------------------------------------------------ S4 (pack -> top drink card)
+class S4(Slide):
+    kind = "drift"
+    duration = 6.0
+    PACK_T = 0.25  # pack starts dropping
+    builds = {"title": ("rise", 3.9, 0.55), "sub": ("rise", 4.05, 0.55), "handle": ("rise", 4.2, 0.5)}
+
+    def __init__(self, data):
+        super().__init__(data)
+        self.pack = Pack(["Tu", "top", "drink"], "PAQUETE DE DRINKS\nCOLECCIONABLES", "#1", 7)
+        self.card = self.L.pop("card")
+
+    def render(self, t):
+        tp = t - self.PACK_T
+        reveal = ease_in_out(prog(tp, 3.0, 0.8))
+        bgd = self.bg(t)
+        stage = stage_bg(t)
+        frame = stage * (1 - reveal) + bgd * reveal
+        L = self.card
+        fcx, fcy = L.x + L.w / 2, L.y + L.h / 2
+
+        if tp < 3.55:
+            pack_sequence(frame, self.pack, max(0.0, tp), L.rgba,
+                          lambda p: (fcx, fcy, 1.0, 0.0, 0.0))
+        else:
+            # card has landed: idle 3D sway
+            k = clamp((tp - 3.55) / 0.6)
+            ry = 7 * math.sin((tp - 3.55) * 1.6) * k
+            rx = 3 * math.sin((tp - 3.55) * 1.2) * k
+            Hc = homography(L.w, L.h, fcx, fcy + 6 * math.sin(tp * 1.8) * k, 1.0, ry, rx)
+            blit(frame, L.rgba, Hc, 1.0, persp=True)
+            self.shine(frame, tp, Hc)
+        for name, Ly in self.L.items():
+            kind, st, du = self.builds.get(name, ("none", 0, 0))
+            s, ty, a, _ = anim_in(kind, t, st, du)
+            Ly.draw(frame, s, 0, 0, ty, a)
+        k = clamp((t - 3.7) * 2)
+        for i, (px, py, r) in enumerate([(762, 160, 16), (147, 330, 14), (780, 550, 14), (90, 760, 12)]):
+            x, y = self.P(px, py)
+            tw = 0.5 + 0.5 * math.sin(t * 4.2 + i * 1.7)
+            glow_star(frame, x, y, r * (0.8 + 0.5 * tw), (225, 235, 255), k * tw * 0.8)
+        return zoom(frame, 1.0 + 0.02 * clamp((t - 3.5) / 2.5))
+
+    def shine(self, frame, tp, Hc):
+        L = self.card
+        for start in (3.75, 5.0):
+            p = prog(tp, start, 0.85)
+            if 0 < p < 1:
+                y, x = np.mgrid[0:L.h, 0:L.w].astype(np.float32)
+                pos = lerp(-300, L.w + L.h * 0.55 + 300, ease_in_out(p))
+                band = np.exp(-(((x + y * 0.55) - pos) / 60.0) ** 2) * 0.6
+                a = (L.rgba[..., 3].astype(np.float32) / 255.0) * band
+                lay = np.dstack([np.full((L.h, L.w, 3), 255, np.uint8), (a * 255).astype(np.uint8)])
+                blit(frame, lay, Hc, 1.0, persp=True)
 
 
-def trans_stripes(A, B, p):
-    """Diagonal colour bands sweep across (Wrapped-style)."""
-    out = A if p < 0.5 else B
-    arr = to_np(out)
-    n = 7
-    bh = H / n + 2
-    yy = np.arange(H, dtype=np.float32)
-    for i in range(n):
-        lo, hi = int(i * H / n), int(min(H, (i + 1) * H / n + 1))
-        d = i * 0.06
-        pin = ease_in_out(clamp((p - d) / 0.5))
-        pout = ease_in_out(clamp((p - 0.5 - d * 0.5) / 0.45))
-        left = pout * (W + 400) - 200
-        right = pin * (W + 400) - 200
-        c = np.array(COLS[i % 3], np.float32)
-        l, r = int(max(0, left)), int(min(W, right))
-        if r > l:
-            arr[lo:hi, l:r] = c
-    return to_im(arr)
+# ------------------------------------------------------------------ intro (pack -> cover)
+class Intro:
+    duration = 3.9
+
+    def __init__(self, s1data):
+        self.pack = Pack(["Tu", "MÖL", "Wrapped"], "PAQUETE DE DRINKS\nCOLECCIONABLES", "#1-5", 3)
+        self.s1 = s1data
+        self.card = rounded_rgba(s1data["design"], 30)
+        self.oy = s1data["oy"]
+
+    def render(self, t, s1_frame):
+        out = ease_in_out(prog(t, 2.75, 0.8))
+        stage = stage_bg(t)
+        frame = stage * (1 - out) + s1_frame * out if out > 0 else stage
+        ch, cw = self.card.shape[:2]
+        card = self.card
+        if out > 0.98:
+            return s1_frame
+        if out > 0:
+            # corners square up as the card becomes the full screen
+            r = int(lerp(30, 1, out))
+            card = rounded_rgba(self.s1["design"], max(1, r))
+
+        def final(p):
+            return W / 2, self.oy + ch / 2, 1.0, 0.0, 0.0
+        pack_sequence(frame, self.pack, t, card, final)
+        return frame
 
 
-def trans_iris(A, B, p):
-    cx, cy = W / 2, H * 0.5
-    yy, xx = np.ogrid[0:H, 0:W]
-    d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-    R = math.hypot(W, H) / 2 + 40
+# ------------------------------------------------------------------ transitions
+def wave_colors(s):
+    """Map 0..1 wave intensity to the neon sound-wave palette."""
+    stops = np.array([[14, 11, 26], [40, 30, 140], [70, 70, 255], [80, 200, 255],
+                      [150, 230, 90], [215, 250, 170]], np.float32)
+    idx = np.clip(s, 0, 1) * (len(stops) - 1)
+    i0 = np.floor(idx).astype(int).clip(0, len(stops) - 2)
+    fr = (idx - i0)[..., None]
+    return stops[i0] * (1 - fr) + stops[i0 + 1] * fr
+
+
+D_TOP = np.sqrt(((XX - W / 2) / 1.5) ** 2 + (YY + 120) ** 2)
+D_BOT = np.sqrt(((XX - W / 2) / 1.5) ** 2 + (YY - H - 120) ** 2)
+D_WAVE = np.minimum(D_TOP, D_BOT)
+D_RING = np.sqrt((XX - W / 2) ** 2 + ((YY - H * 0.55) * 1.0) ** 2)
+
+
+def neon_arcs(dist, reach, phase, period):
+    """Glowing sound-wave arcs out to `reach` px from their source; returns (alpha, colour)."""
+    x = (dist - phase) / period
+    band = 0.5 + 0.5 * np.cos(x * 2 * np.pi)
+    core = band ** 6
+    soft = band ** 2
+    fade = 1 - smoothstep(reach * 0.55, reach, dist)
+    a = np.clip((core * 1.0 + soft * 0.45) * fade, 0, 1)
+    # outer arcs blue, inner (closer to the source) lime-green
+    near = 1 - smoothstep(0, max(reach, 1), dist)
+    s = np.clip(0.35 + 0.45 * core + 0.35 * near * core, 0, 1)
+    return a, wave_colors(s * 0.999 + 0.0)
+
+
+def through_dark(A, B, p):
+    """A dims to the stage colour, then B rises out of it."""
     if p < 0.5:
-        q = ease_in_out(p / 0.5)
-        arr = to_np(A)
-        r1 = q * R * 1.05
-        r2 = max(0, (q - 0.25) / 0.75) * R
-        arr[d < r1] = LIME
-        arr[d < r2] = LILAC
-    else:
-        q = ease_in_out((p - 0.5) / 0.5)
-        arr = np.empty((H, W, 3), np.float32)
-        arr[:] = LILAC
-        bb = to_np(B)
-        r = q * R * 1.05
-        ring = (d < r + 50) & (d >= r)
-        arr[ring] = LIME
-        inside = d < r
-        arr[inside] = bb[inside]
-    return to_im(arr)
+        k = ease_in_out(p / 0.5)
+        return A * (1 - k) + INK * k
+    k = ease_in_out((p - 0.5) / 0.5)
+    return INK * (1 - k) + B * k
 
 
-def trans_zoom(A, B, p):
-    q = ease_in_out(p)
-    a = zoom_frame(A, 1 + 1.6 * ease_in_cubic(p))
-    b = zoom_frame(B, lerp(0.7, 1.0, ease_out_cubic(p)))
-    flash = math.exp(-((p - 0.5) / 0.12) ** 2)
-    arr = to_np(a) * (1 - q) + to_np(b) * q
-    arr = arr + (np.array(LIME, np.float32) - arr) * flash * 0.55
-    return to_im(arr)
+def trans_waves(A, B, p):
+    """Wrapped intro look: neon sound waves pulse in from top & bottom, swap, pull back."""
+    base = through_dark(A, B, p)
+    reach = math.sin(math.pi * p) ** 0.7 * 1050
+    a, col = neon_arcs(D_WAVE, reach, p * 260, 125)
+    return base * (1 - a[..., None]) + col * a[..., None]
 
 
-def trans_bars(A, B, p):
-    arr = to_np(A if p < 0.5 else B)
-    n = 6
-    bw = W / n
-    for i in range(n):
-        d = (i if i % 2 == 0 else n - i) * 0.035
-        pin = ease_in_out(clamp((p - d) / 0.45))
-        pout = ease_in_out(clamp((p - 0.5 - d) / 0.42))
-        top = H - pin * (H + 100)
-        bot = H - pout * (H + 100)
-        x0, x1 = int(i * bw), int(min(W, (i + 1) * bw + 1))
-        y0, y1 = int(max(0, top)), int(min(H, bot))
-        if y1 > y0:
-            arr[y0:y1, x0:x1] = COLS[(i + 1) % 3]
-    return to_im(arr)
+def trans_rings(A, B, p):
+    """Concentric rings ripple out from the centre (matches the last slide's rings)."""
+    base = through_dark(A, B, p)
+    reach = math.sin(math.pi * p) ** 0.6 * 1150
+    a, col = neon_arcs(D_RING, reach, -p * 300, 105)
+    col = col * np.array([0.8, 0.95, 1.1], np.float32)
+    return np.clip(base * (1 - a[..., None]) + col * a[..., None], 0, 255)
 
 
-TRANSITIONS = [trans_stripes, trans_iris, trans_zoom, trans_bars]
+def trans_swipe(A, B, p):
+    e = ease_in_out(p)
+    out = np.empty_like(A)
+    off = int(round(e * H))
+    out[:H - off] = A[off:] * (1 - 0.35 * e)
+    out[H - off:] = B[:off]
+    # thin lime edge line between the stories
+    if 0 < off < H:
+        y = H - off
+        out[max(0, y - 3):y + 3] = LIME
+    return out
 
 
-# ---------------------------------------------------------------- frame dispatch
-def slide_frame(k, t_global):
-    sl = STATE["slides"][k]
-    return sl.render(t_global - STATE["starts"][k])
+# ------------------------------------------------------------------ timeline
+STATE = {}
+
+
+def init(cache):
+    sl = [load_slide(cache, n) for n in range(1, 6)]
+    STATE["intro"] = Intro(sl[0])
+    slides = [S1(sl[0]), S2(sl[1]), S3(sl[2]), S4(sl[3]), S5(sl[4])]
+    STATE["slides"] = slides
+    starts = [Intro.duration]
+    for s in slides[:-1]:
+        starts.append(starts[-1] + s.duration)
+    STATE["starts"] = starts
+    STATE["total"] = starts[-1] + slides[-1].duration
+
+
+# transition after slide k: (function, length)
+TRANS = [(trans_waves, 1.0), (trans_swipe, 0.55), (trans_swipe, 0.55), (trans_rings, 1.0)]
+
+
+def frame_at(t):
+    slides, starts = STATE["slides"], STATE["starts"]
+    if t < Intro.duration:
+        s1 = slides[0].render(0.0)
+        return STATE["intro"].render(t, s1)
+    for k in range(1, 5):
+        fn, ln = TRANS[k - 1]
+        b = starts[k]
+        if b - ln / 2 <= t < b + ln / 2:
+            p = (t - (b - ln / 2)) / ln
+            A = slides[k - 1].render(t - starts[k - 1])
+            B = slides[k].render(t - b)
+            return fn(A, B, p)
+    k = max(i for i in range(5) if starts[i] <= t)
+    return slides[k].render(t - starts[k])
 
 
 def render_frame(fi):
-    t = fi / FPS
-    starts = STATE["starts"]
-    if t < INTRO:
-        im = render_intro(t)
-    else:
-        im = None
-        for k in range(1, 5):
-            b = starts[k]
-            if b - TRANS / 2 <= t < b + TRANS / 2:
-                p = (t - (b - TRANS / 2)) / TRANS
-                A = slide_frame(k - 1, t)
-                B = slide_frame(k, t)
-                im = TRANSITIONS[k - 1](A, B, p)
-                break
-        if im is None:
-            k = max(i for i in range(5) if starts[i] <= t)
-            im = slide_frame(k, t)
-    return im.tobytes()
+    f = frame_at(fi / FPS)
+    return np.clip(f, 0, 255).astype(np.uint8).tobytes()
 
 
 def main():
-    slides_dir, out = sys.argv[1], sys.argv[2]
-    only = sys.argv[3:]  # optional frame indices -> png previews
-    n = total_frames(slides_dir)
-    if only:
-        for f in only:
-            Image.frombytes("RGB", (W, H), render_frame(int(f))).save(f"{out}_{f}.png")
+    cache, out = sys.argv[1], sys.argv[2]
+    init(cache)
+    n = int(round(STATE["total"] * FPS))
+    if len(sys.argv) > 3:
+        for f in sys.argv[3:]:
+            fi = int(f)
+            img = np.frombuffer(render_frame(fi), np.uint8).reshape(H, W, 3)
+            cv2.imwrite(f"{out}_{fi:04d}.jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        print("total frames", n)
         return
     ff = subprocess.Popen([
         "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
         "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
         "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
         "-profile:v", "high", "-movflags", "+faststart", out], stdin=subprocess.PIPE)
-    with Pool(4, initializer=init_worker, initargs=(slides_dir,)) as pool:
-        for i, buf in enumerate(pool.imap(render_frame, range(n), chunksize=4)):
+    with Pool(4, initializer=init, initargs=(cache,)) as pool:
+        for i, buf in enumerate(pool.imap(render_frame, range(n), chunksize=3)):
             ff.stdin.write(buf)
-            if i % 60 == 0:
+            if i % 90 == 0:
                 print(f"frame {i}/{n}", flush=True)
     ff.stdin.close()
     ff.wait()
